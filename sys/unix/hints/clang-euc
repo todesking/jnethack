@@ -1,0 +1,56 @@
+# Hints for building JNetHack with clang (Apple clang / emscripten-adjacent
+# toolchains) using an EUC-JP source tree (internal kanji code = EUC).
+#
+# Derived from hints/macosx10.10. Differences:
+#   - CC=cc (clang). gcc-9 was only required for -fexec-charset=cp932
+#     (internal code = SJIS); clang does not support that flag, so this
+#     configuration uses the EUC-JP internal code instead, same as the
+#     official Linux build. Convert the whole tree to EUC-JP first
+#     (japanese/set_clang.sh does this).
+#   - EUC-JP bytes in string literals only trigger -Winvalid-source-encoding
+#     on clang, so the warning is disabled.
+#   - WANT_SOURCE_INSTALL: "make all" installs into ./playground inside the
+#     source tree; no privileged paths are touched.
+#
+# Usage (from the base directory):
+#   sh japanese/set_clang.sh
+#   make all
+
+#-PRE
+WANT_WIN_TTY=1
+WANT_DEFAULT=tty
+WANT_SOURCE_INSTALL=1
+
+GAMEUID  = $(USER)
+GAMEGRP  = games
+
+CC=cc
+CFLAGS+=-fcommon
+CFLAGS+=-Wno-comment -Wno-unused-parameter -Wno-overlength-strings
+CFLAGS+=-Wno-invalid-source-encoding -Wno-error=implicit-function-declaration
+CFLAGS+=-Wall -Wextra -Wno-missing-field-initializers -Wimplicit -Wreturn-type -Wunused -Wformat -Wswitch -Wshadow -Wwrite-strings -DGCC_WARN -ansi -pedantic -Wno-long-long
+CFLAGS+=-g -I../include
+CFLAGS+= -DNOMAIL -DNOTPARMDECL -DHACKDIR=\"$(HACKDIR)\"
+CFLAGS+= -DDEFAULT_WINDOW_SYS=\"$(WANT_DEFAULT)\" -DDLB
+CFLAGS+= -DGREPPATH=\"/usr/bin/grep\"
+
+WINSRC = $(WINTTYSRC)
+WINOBJ = $(WINTTYOBJ)
+WINLIB = $(WINTTYLIB)
+WINTTYLIB=-lncurses -liconv
+
+LINK=$(CC)
+
+PREFIX=$(abspath $(NHSROOT))
+HACKDIR=$(PREFIX)/playground
+CHOWN=/usr/bin/true
+CHGRP=/usr/bin/true
+GAMEPERM = 0700
+VARFILEPERM = 0600
+VARDIRPERM = 0700
+POSTINSTALL+= sh sys/unix/hints/macosx.sh editsysconf sys/unix/sysconf $(HACKDIR)/sysconf;
+MOREALL=$(MAKE) install
+CFLAGS+=-DSYSCF -DSYSCF_FILE=\"$(HACKDIR)/sysconf\" -DSECURE
+
+INSTDIR=$(HACKDIR)
+VARDIR=$(HACKDIR)
