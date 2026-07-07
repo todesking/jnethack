@@ -1,0 +1,177 @@
+# Makefile.wasm -- stage-2 (target) build: JNetHack 3.6.7 -> WebAssembly.
+#
+# Two-stage build:
+#   stage 1 (host):   sh japanese/set_clang.sh && make all
+#                     -> EUC-JP tree, generated headers, ./playground
+#   stage 2 (target): make -f sys/wasm/Makefile.wasm -j8
+#                     -> targets/wasm/jnethack.js + .wasm + .data
+#
+# Data files (.lev, dungeon, quest.dat, nhdat) and date.h embed
+# struct sizes of the generating tool (VERSION_SANITY*, version_info
+# headers), which differ between the 64-bit host and wasm32.  The
+# stage-1 artifacts therefore cannot be reused: this makefile rebuilds
+# makedefs/lev_comp/dgn_comp/dlb with emcc, runs them under node
+# (-sNODERAWFS), regenerates date.h and the dat files, and packs a
+# wasm32 nhdat before compiling the game itself.
+#
+# The tree must already be EUC-JP (stage 1 does that); string literals
+# with EUC bytes only trigger -Winvalid-source-encoding on clang/emcc.
+#
+# The game data (./playground, with the wasm32 nhdat) is packaged with
+# emscripten's --preload-file and mounted at $(HACKDIR) in the wasm
+# virtual FS.
+
+EMCC ?= emcc
+NODE ?= node
+
+OUT  := targets/wasm
+O    := $(OUT)/obj
+TOOL := $(OUT)/tools
+
+# Path of the game directory inside the emscripten virtual FS.
+HACKDIR := /playground
+
+COMMON_DEFINES := -DNOMAIL -DNOTPARMDECL -DDLB -DSECURE \
+	-DHACKDIR=\"$(HACKDIR)\" \
+	-DSYSCF -DSYSCF_FILE=\"$(HACKDIR)/sysconf\"
+
+DEFINES := $(COMMON_DEFINES) \
+	-DNOTTYGRAPHICS -DSHIM_GRAPHICS -DDEFAULT_WINDOW_SYS=\"shim\"
+
+# makedefs refuses to run when no windowing system is configured, and
+# the tools never link window code anyway, so leave TTY_GRAPHICS on
+# (config.h default) for them.  date.h is shared by tools and game, so
+# the version checks stay consistent.
+TOOLDEFINES := $(COMMON_DEFINES)
+
+WARNS := -Wno-invalid-source-encoding -Wno-comment \
+	-Wno-error=implicit-function-declaration
+
+CFLAGS := -O2 -Iinclude $(WARNS) $(DEFINES)
+TOOLCFLAGS := -O2 -Iinclude $(WARNS) $(TOOLDEFINES)
+
+LFLAGS := -sALLOW_MEMORY_GROWTH -sSTACK_SIZE=2097152 -sEXIT_RUNTIME=1 \
+	--preload-file playground@$(HACKDIR)
+
+# Build-time tools run on the real filesystem via node.
+TOOLLFLAGS := -sNODERAWFS -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH
+
+# ---------------------------------------------------------------- sources
+
+# HACKCSRC + GENCSRC(vis_tab.c) from src/Makefile
+GAME_C := monstj.c objectsj.c allmain.c alloc.c apply.c artifact.c attrib.c \
+	ball.c bones.c botl.c cmd.c dbridge.c decl.c detect.c dig.c display.c \
+	dlb.c do.c do_name.c do_wear.c dog.c dogmove.c dokick.c dothrow.c \
+	drawing.c dungeon.c eat.c end.c engrave.c exper.c explode.c \
+	extralev.c files.c fountain.c hack.c hacklib.c invent.c isaac64.c \
+	light.c lock.c mail.c makemon.c mapglyph.c mcastu.c mhitm.c mhitu.c \
+	minion.c mklev.c mkmap.c mkmaze.c mkobj.c mkroom.c mon.c mondata.c \
+	monmove.c mplayer.c mthrowu.c muse.c music.c o_init.c objnam.c \
+	options.c pager.c pickup.c pline.c polyself.c potion.c pray.c \
+	priest.c quest.c questpgr.c read.c rect.c region.c restore.c rip.c \
+	rnd.c role.c rumors.c save.c shk.c shknam.c sit.c sounds.c sp_lev.c \
+	spell.c steal.c steed.c sys.c teleport.c timeout.c topten.c track.c \
+	trap.c u_init.c uhitm.c vault.c version.c vision.c vis_tab.c \
+	weapon.c were.c wield.c windows.c wizard.c worm.c worn.c write.c \
+	zap.c
+
+# SYSSRC + REGEXOBJ source (Sysunix)
+SYS_C := ioctl.c unixtty.c unixmain.c unixunix.c unixres.c posixregex.c
+
+# JSRC
+JAP_C := jconj.c jlib.c
+
+WIN_C := winshim.c
+
+vpath %.c src:sys/share:sys/unix:japanese:win/shim
+
+OBJS := $(addprefix $(O)/,$(GAME_C:.c=.o) $(SYS_C:.c=.o) $(JAP_C:.c=.o) \
+	$(WIN_C:.c=.o))
+
+# ------------------------------------------------------------------ game
+
+all: $(OUT)/jnethack.js
+
+$(OUT)/jnethack.js: $(OBJS) $(O)/.data-stamp
+	$(EMCC) $(LFLAGS) -o $@ $(OBJS)
+
+$(O)/%.o: %.c $(O)/.data-stamp
+	$(EMCC) $(CFLAGS) -c -o $@ $<
+
+# ----------------------------------------------------------------- tools
+# Object lists follow util/Makefile (MAKEOBJS, SPLEVOBJS, DGNCOMPOBJS,
+# DLBOBJS).  The pregenerated parsers must already be in util/
+# (japanese/set_clang.sh copies them).
+
+$(TOOL)/makedefs.js: util/makedefs.c src/monst.c src/objects.c | $(TOOL)
+	$(EMCC) $(TOOLCFLAGS) $(TOOLLFLAGS) -o $@ $^
+
+# makedefs computes the VERSION_SANITY* values from its own (wasm32)
+# struct sizes at run time, but lev_comp/dgn_comp bake date.h macros in
+# at compile time -- so date.h must be regenerated before they build.
+include/date.h: $(TOOL)/makedefs.js playground/sysconf
+	cd dat && $(NODE) ../$(TOOL)/makedefs.js -v
+
+$(TOOL)/lev_comp.js: util/lev_yacc.c util/lev_lex.c util/lev_main.c \
+		util/panic.c src/alloc.c src/drawing.c src/decl.c \
+		src/monst.c src/objects.c include/date.h | $(TOOL)
+	$(EMCC) $(TOOLCFLAGS) $(TOOLLFLAGS) -o $@ $(filter %.c,$^)
+
+$(TOOL)/dgn_comp.js: util/dgn_yacc.c util/dgn_lex.c util/dgn_main.c \
+		util/panic.c src/alloc.c include/date.h | $(TOOL)
+	$(EMCC) $(TOOLCFLAGS) $(TOOLLFLAGS) -o $@ $(filter %.c,$^)
+
+$(TOOL)/dlb.js: util/dlb_main.c src/dlb.c util/panic.c src/alloc.c \
+		include/date.h | $(TOOL)
+	$(EMCC) $(TOOLCFLAGS) $(TOOLLFLAGS) -o $@ $(filter %.c,$^)
+
+$(TOOL) $(O):
+	mkdir -p $@
+
+# ------------------------------------------------------------------ data
+# Regenerate everything a tool writes a version_info header (or
+# VERSION_SANITY value) into, using the wasm32 tools.  Recipes mirror
+# dat/Makefile and the top-level Makefile ("dlb cf nhdat $(DATDLB)").
+# pm.h/onames.h/vis_tab.* are architecture-independent, so the stage-1
+# versions are kept.
+
+SPEC_DES := bigroom castle endgame gehennom knox medusa mines oracle \
+	sokoban tower yendor
+QUEST_DES := Arch Barb Caveman Healer Knight Monk Priest Ranger Rogue \
+	Samurai Tourist Valkyrie Wizard
+
+DATHELP := help hh cmdhelp keyhelp history opthelp wizhelp
+VARDATD := bogusmon data engrave epitaph oracles options quest.dat rumors
+
+$(O)/.data-stamp: $(TOOL)/makedefs.js $(TOOL)/lev_comp.js \
+		$(TOOL)/dgn_comp.js $(TOOL)/dlb.js include/date.h | $(O)
+	cd dat && $(NODE) ../$(TOOL)/makedefs.js -d
+	cd dat && $(NODE) ../$(TOOL)/makedefs.js -r
+	cd dat && $(NODE) ../$(TOOL)/makedefs.js -q
+	cd dat && $(NODE) ../$(TOOL)/makedefs.js -h
+	cd dat && $(NODE) ../$(TOOL)/makedefs.js -s
+	cd dat && for f in $(SPEC_DES) $(QUEST_DES); do \
+		$(NODE) ../$(TOOL)/lev_comp.js $$f.des || exit 1; done
+	cd dat && $(NODE) ../$(TOOL)/makedefs.js -e
+	cd dat && $(NODE) ../$(TOOL)/dgn_comp.js dungeon.pdf
+	cd dat && LC_ALL=C $(NODE) ../$(TOOL)/dlb.js cf nhdat $(DATHELP) \
+		dungeon tribute \
+		asmodeus.lev baalz.lev bigrm-*.lev castle.lev fakewiz?.lev \
+		juiblex.lev knox.lev medusa-?.lev minend-?.lev minefill.lev \
+		minetn-?.lev oracle.lev orcus.lev sanctum.lev soko?-?.lev \
+		tower?.lev valley.lev wizard?.lev \
+		astral.lev air.lev earth.lev fire.lev water.lev \
+		???-goal.lev ???-fil?.lev ???-loca.lev ???-strt.lev \
+		$(VARDATD)
+	cp dat/nhdat playground/nhdat
+	touch $@
+
+playground/sysconf:
+	@echo "Run the stage-1 (native) build first:" >&2
+	@echo "  sh japanese/set_clang.sh && make all" >&2
+	@false
+
+clean:
+	rm -rf $(OUT)
+
+.PHONY: all clean
