@@ -35,8 +35,11 @@ COMMON_DEFINES := -DNOMAIL -DNOTPARMDECL -DDLB -DSECURE \
 	-DHACKDIR=\"$(HACKDIR)\" \
 	-DSYSCF -DSYSCF_FILE=\"$(HACKDIR)/sysconf\"
 
+# TEXT_TOMBSTONE compiles genl_outrip (src/rip.c) even without a tty
+# port, so the tombstone reaches the shim as putstr calls.
 DEFINES := $(COMMON_DEFINES) \
-	-DNOTTYGRAPHICS -DSHIM_GRAPHICS -DDEFAULT_WINDOW_SYS=\"shim\"
+	-DNOTTYGRAPHICS -DSHIM_GRAPHICS -DDEFAULT_WINDOW_SYS=\"shim\" \
+	-DTEXT_TOMBSTONE
 
 # makedefs refuses to run when no windowing system is configured, and
 # the tools never link window code anyway, so leave TTY_GRAPHICS on
@@ -50,7 +53,15 @@ WARNS := -Wno-invalid-source-encoding -Wno-comment \
 CFLAGS := -O2 -Iinclude $(WARNS) $(DEFINES)
 TOOLCFLAGS := -O2 -Iinclude $(WARNS) $(TOOLDEFINES)
 
-LFLAGS := -sALLOW_MEMORY_GROWTH -sSTACK_SIZE=2097152 -sEXIT_RUNTIME=1 \
+# Asyncify lets the never-returning moveloop suspend inside
+# local_callback (win/shim/winshim.c) while JS awaits user input.
+LFLAGS := -O2 -sALLOW_MEMORY_GROWTH -sSTACK_SIZE=2097152 -sEXIT_RUNTIME=1 \
+	-sASYNCIFY -sASYNCIFY_IMPORTS=local_callback \
+	-sALLOW_TABLE_GROWTH \
+	-sMODULARIZE -sEXPORT_ES6=1 \
+	-sEXPORTED_FUNCTIONS=_main,_shim_graphics_set_callback,_shim_describe_cell,_malloc,_free \
+	-sEXPORTED_RUNTIME_METHODS=cwrap,ccall,addFunction,removeFunction,UTF8ToString,stringToUTF8,getValue,setValue,ENV,FS,IDBFS,HEAPU8 \
+	-lidbfs.js \
 	--preload-file playground@$(HACKDIR)
 
 # Build-time tools run on the real filesystem via node.
