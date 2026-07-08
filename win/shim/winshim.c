@@ -780,7 +780,19 @@ DECLCB(int, shim_select_menu, (winid window, int how, MENU_ITEM_P **menu_list),
     "iiip", A2P window, A2P how, P2V menu_list)
 DECLCB(char, shim_message_menu, (CHAR_P let, int how, const char *mesg),
     "ciis", A2P let, A2P how, P2V mesg)
-VDECLCB(shim_update_inventory, (void), "v")
+/* Mirror NetHack 5.0's shim: drive the permanent inventory window from
+ * C instead of bouncing through the JS callback (which would re-enter
+ * Asyncify).  display_inventory() repopulates WIN_INVEN through the
+ * normal start_menu/add_menu/select_menu window calls; the client
+ * treats WIN_INVEN menus as a non-blocking background window. */
+void shim_update_inventory(void);
+void
+shim_update_inventory(void)
+{
+    if (iflags.perm_invent && iflags.window_inited && WIN_INVEN != WIN_ERR)
+        display_inventory((char *) 0, FALSE);
+}
+
 VDECLCB(shim_mark_synch, (void), "v")
 VDECLCB(shim_wait_synch, (void), "v")
 #ifdef CLIPPING
