@@ -691,11 +691,659 @@ shim_exit_nhwindows(const char *str)
     debugf("SHIM GRAPHICS: shim_exit_nhwindows done.\n");
 }
 
+/* --- menu-driven character selection --------------------------------
+ *
+ * Ported from 3.6.7's tty_player_selection(), rewritten against the
+ * generic windowport API so every prompt reaches the JS client as
+ * ordinary yn_function/menu callbacks.  Differences from the tty
+ * version:
+ *  - no BASE_WINDOW status display (role_selection_prolog) between
+ *    menus; the client renders menus as self-contained dialogs
+ *  - quitting is impossible: the quit menu entry is omitted and
+ *    ESC/cancel answers mean "pick randomly" (this port must never
+ *    terminate the process)
+ *  - menu titles are ASCII English: jnethack's translated titles live
+ *    in wintty.c (not compiled here) and this file must stay ASCII;
+ *    all entry texts come from the core's translated data
+ */
+
+static void plsel_setup_rolemenu(winid, boolean, int, int, int);
+static void plsel_setup_racemenu(winid, boolean, int, int, int);
+static void plsel_setup_gendmenu(winid, boolean, int, int, int);
+static void plsel_setup_algnmenu(winid, boolean, int, int, int);
+static boolean plsel_reset_role_filtering(void);
+static void plsel_run_menus(void);
+
+/* add entries a-Archeologist, b-Barbarian, &c to menu being built */
+static void
+plsel_setup_rolemenu(winid win, boolean filtering, int race, int gend,
+                     int algn)
+{
+    anything any;
+    int i;
+    boolean role_ok;
+    char thisch, lastch = '\0', rolenamebuf[50];
+
+    any = zeroany;
+    for (i = 0; roles[i].name.m; i++) {
+        role_ok = ok_role(i, race, gend, algn);
+        if (filtering && !role_ok)
+            continue;
+        if (filtering)
+            any.a_int = i + 1;
+        else
+            any.a_string = roles[i].name.m;
+        thisch = lowc(*roles[i].filecode);
+        if (thisch == lastch)
+            thisch = highc(thisch);
+        Strcpy(rolenamebuf, roles[i].name.m);
+        if (roles[i].name.f) {
+            /* role has distinct name for female (C,P) */
+            if (gend == 1) {
+                /* female already chosen; replace male name */
+                Strcpy(rolenamebuf, roles[i].name.f);
+            } else if (gend < 0) {
+                /* not chosen yet; append slash+female name */
+                Strcat(rolenamebuf, "/");
+                Strcat(rolenamebuf, roles[i].name.f);
+            }
+        }
+        /* !filtering implies plsel_reset_role_filtering() where we want
+           to mark this role as preselected if current filter excludes it */
+        add_menu(win, NO_GLYPH, &any, thisch, 0, ATR_NONE, an(rolenamebuf),
+                 (!filtering && !role_ok) ? MENU_SELECTED : MENU_UNSELECTED);
+        lastch = thisch;
+    }
+}
+
+static void
+plsel_setup_racemenu(winid win, boolean filtering, int role, int gend,
+                     int algn)
+{
+    anything any;
+    boolean race_ok;
+    int i;
+    char this_ch;
+
+    any = zeroany;
+    for (i = 0; races[i].noun; i++) {
+        race_ok = ok_race(role, i, gend, algn);
+        if (filtering && !race_ok)
+            continue;
+        if (filtering)
+            any.a_int = i + 1;
+        else
+            any.a_string = races[i].noun;
+        this_ch = lowc(*races[i].filecode);
+        /* filtering: picking race, so choose by first letter, with
+           capital letter as unseen accelerator;
+           !filtering: resetting filter rather than picking, choose by
+           capital letter since lowercase role letters will be present */
+        add_menu(win, NO_GLYPH, &any,
+                 filtering ? this_ch : highc(this_ch),
+                 filtering ? highc(this_ch) : 0,
+                 ATR_NONE, races[i].noun,
+                 (!filtering && !race_ok) ? MENU_SELECTED : MENU_UNSELECTED);
+    }
+}
+
+static void
+plsel_setup_gendmenu(winid win, boolean filtering, int role, int race,
+                     int algn)
+{
+    anything any;
+    boolean gend_ok;
+    int i;
+    char this_ch;
+
+    any = zeroany;
+    for (i = 0; i < ROLE_GENDERS; i++) {
+        gend_ok = ok_gend(role, race, i, algn);
+        if (filtering && !gend_ok)
+            continue;
+        if (filtering)
+            any.a_int = i + 1;
+        else
+            any.a_string = genders[i].adj;
+        this_ch = lowc(*genders[i].filecode);
+        /* (see plsel_setup_racemenu for explanation of selector letters
+           and plsel_setup_rolemenu for preselection) */
+        add_menu(win, NO_GLYPH, &any,
+                 filtering ? this_ch : highc(this_ch),
+                 filtering ? highc(this_ch) : 0,
+                 ATR_NONE, genders[i].adj,
+                 (!filtering && !gend_ok) ? MENU_SELECTED : MENU_UNSELECTED);
+    }
+}
+
+static void
+plsel_setup_algnmenu(winid win, boolean filtering, int role, int race,
+                     int gend)
+{
+    anything any;
+    boolean algn_ok;
+    int i;
+    char this_ch;
+
+    any = zeroany;
+    for (i = 0; i < ROLE_ALIGNS; i++) {
+        algn_ok = ok_align(role, race, gend, i);
+        if (filtering && !algn_ok)
+            continue;
+        if (filtering)
+            any.a_int = i + 1;
+        else
+            any.a_string = aligns[i].noun; /* jp: noun, not adj */
+        this_ch = lowc(*aligns[i].filecode);
+        add_menu(win, NO_GLYPH, &any,
+                 filtering ? this_ch : highc(this_ch),
+                 filtering ? highc(this_ch) : 0,
+                 ATR_NONE, aligns[i].noun,
+                 (!filtering && !algn_ok) ? MENU_SELECTED : MENU_UNSELECTED);
+    }
+}
+
+static boolean
+plsel_reset_role_filtering(void)
+{
+    winid win;
+    anything any;
+    int i, n;
+    menu_item *selected = 0;
+
+    win = create_nhwindow(NHW_MENU);
+    start_menu(win);
+    any = zeroany;
+
+    /* no extra blank line preceding this entry; end_menu supplies one */
+    add_menu(win, NO_GLYPH, &any, 0, 0, ATR_NONE,
+             "Unacceptable roles", MENU_UNSELECTED);
+    plsel_setup_rolemenu(win, FALSE, ROLE_NONE, ROLE_NONE, ROLE_NONE);
+
+    add_menu(win, NO_GLYPH, &any, 0, 0, ATR_NONE, "", MENU_UNSELECTED);
+    add_menu(win, NO_GLYPH, &any, 0, 0, ATR_NONE,
+             "Unacceptable races", MENU_UNSELECTED);
+    plsel_setup_racemenu(win, FALSE, ROLE_NONE, ROLE_NONE, ROLE_NONE);
+
+    add_menu(win, NO_GLYPH, &any, 0, 0, ATR_NONE, "", MENU_UNSELECTED);
+    add_menu(win, NO_GLYPH, &any, 0, 0, ATR_NONE,
+             "Unacceptable genders", MENU_UNSELECTED);
+    plsel_setup_gendmenu(win, FALSE, ROLE_NONE, ROLE_NONE, ROLE_NONE);
+
+    add_menu(win, NO_GLYPH, &any, 0, 0, ATR_NONE, "", MENU_UNSELECTED);
+    add_menu(win, NO_GLYPH, &any, 0, 0, ATR_NONE,
+             "Unacceptable alignments", MENU_UNSELECTED);
+    plsel_setup_algnmenu(win, FALSE, ROLE_NONE, ROLE_NONE, ROLE_NONE);
+
+    end_menu(win, "Pick all that apply");
+    n = select_menu(win, PICK_ANY, &selected);
+
+    if (n > 0) {
+        clearrolefilter();
+        for (i = 0; i < n; i++)
+            (void) setrolefilter(selected[i].item.a_string);
+
+        flags.initrole = flags.initrace = flags.initgend = flags.initalign
+            = ROLE_NONE;
+    }
+    if (selected)
+        free((genericptr_t) selected), selected = 0;
+    destroy_nhwindow(win);
+    return (n > 0) ? TRUE : FALSE;
+}
+
+/* try to reduce clutter in the code below... */
+#define ROLE flags.initrole
+#define RACE flags.initrace
+#define GEND flags.initgend
+#define ALGN flags.initalign
+
+static void
+plsel_run_menus(void)
+{
+    int i, k, n, choice, nextpick;
+    boolean getconfirmation, picksomething;
+    char pick4u = 'n';
+    char pbuf[QBUFSZ];
+    winid win;
+    anything any;
+    menu_item *selected = 0;
+
+    /* Used to skip "Is this ok?" if player has already specified all
+     * four facets of role. */
+    picksomething = (ROLE == ROLE_NONE || RACE == ROLE_NONE
+                     || GEND == ROLE_NONE || ALGN == ROLE_NONE);
+    /* Used for '-@';
+     * choose randomly without asking for all unspecified facets.
+     */
+    if (flags.randomall && picksomething) {
+        if (ROLE == ROLE_NONE)
+            ROLE = ROLE_RANDOM;
+        if (RACE == ROLE_NONE)
+            RACE = ROLE_RANDOM;
+        if (GEND == ROLE_NONE)
+            GEND = ROLE_RANDOM;
+        if (ALGN == ROLE_NONE)
+            ALGN = ROLE_RANDOM;
+    }
+
+    /* prevent unnecessary prompting if role forces race (samurai) or gender
+       (valkyrie) or alignment (rogue), or race forces alignment (orc), &c */
+    rigid_role_checks();
+
+    /* Should we randomly pick for the player? */
+    if (ROLE == ROLE_NONE || RACE == ROLE_NONE || GEND == ROLE_NONE
+        || ALGN == ROLE_NONE) {
+        /* the prompt string (translated, built by the core) ends in
+           "[ynaq]?":
+           y - game picks role,&c then asks player to confirm;
+           n - player manually chooses via menu selections;
+           a - like 'y', but skips confirmation and starts game;
+           q - quit... except quitting is not allowed here, so 'q' (and
+               any other unexpected answer) is treated like 'y' */
+        char *prompt = build_plselection_prompt(pbuf, QBUFSZ,
+                                                ROLE, RACE, GEND, ALGN);
+
+        pick4u = lowc(yn_function(prompt, ynaqchars, 'y'));
+        if (pick4u != 'n' && pick4u != 'a')
+            pick4u = 'y';
+    }
+
+ makepicks:
+    nextpick = RS_ROLE;
+    do {
+        if (nextpick == RS_ROLE) {
+            nextpick = RS_RACE;
+            /* Select a role, if necessary;
+               we'll try to be compatible with pre-selected
+               race/gender/alignment, but may not succeed. */
+            if (ROLE < 0) {
+                /* Process the choice */
+                if (pick4u == 'y' || pick4u == 'a' || ROLE == ROLE_RANDOM) {
+                    /* Pick a random role */
+                    k = pick_role(RACE, GEND, ALGN, PICK_RANDOM);
+                    if (k < 0) {
+                        pline("Incompatible role!");
+                        k = randrole(FALSE);
+                    }
+                } else {
+                    /* Prompt for a role */
+                    win = create_nhwindow(NHW_MENU);
+                    start_menu(win);
+                    /* populate the menu with role choices */
+                    plsel_setup_rolemenu(win, TRUE, RACE, GEND, ALGN);
+                    /* add miscellaneous menu entries */
+                    role_menu_extra(ROLE_RANDOM, win, TRUE);
+                    any = zeroany; /* separator, not a choice */
+                    add_menu(win, NO_GLYPH, &any, 0, 0, ATR_NONE, "",
+                             MENU_UNSELECTED);
+                    role_menu_extra(RS_RACE, win, FALSE);
+                    role_menu_extra(RS_GENDER, win, FALSE);
+                    role_menu_extra(RS_ALGNMNT, win, FALSE);
+                    if (gotrolefilter())
+                        role_menu_extra(RS_filter, win, FALSE);
+                    /* (no quit entry; ESC picks randomly instead) */
+                    end_menu(win, "Pick a role or profession");
+                    n = select_menu(win, PICK_ONE, &selected);
+                    /*
+                     * PICK_ONE with preselected choice behaves strangely:
+                     *  n == -1 -- <escape>, so pick randomly (tty quits);
+                     *  n ==  0 -- explicitly chose preselected entry,
+                     *             toggling it off, so use it;
+                     *  n ==  1 -- implicitly chose preselected entry
+                     *             with <space> or <return>;
+                     *  n ==  2 -- explicitly chose a different entry, so
+                     *             both it and preselected one are in list.
+                     */
+                    if (n > 0) {
+                        choice = selected[0].item.a_int;
+                        if (n > 1 && choice == ROLE_RANDOM)
+                            choice = selected[1].item.a_int;
+                    } else
+                        choice = ROLE_RANDOM; /* ESC: random, never quit */
+                    if (selected)
+                        free((genericptr_t) selected), selected = 0;
+                    destroy_nhwindow(win);
+
+                    if (choice == RS_menu_arg(RS_ALGNMNT)) {
+                        ALGN = k = ROLE_NONE;
+                        nextpick = RS_ALGNMNT;
+                    } else if (choice == RS_menu_arg(RS_GENDER)) {
+                        GEND = k = ROLE_NONE;
+                        nextpick = RS_GENDER;
+                    } else if (choice == RS_menu_arg(RS_RACE)) {
+                        RACE = k = ROLE_NONE;
+                        nextpick = RS_RACE;
+                    } else if (choice == RS_menu_arg(RS_filter)) {
+                        ROLE = k = ROLE_NONE;
+                        (void) plsel_reset_role_filtering();
+                        nextpick = RS_ROLE;
+                    } else if (choice == ROLE_RANDOM) {
+                        k = pick_role(RACE, GEND, ALGN, PICK_RANDOM);
+                        if (k < 0)
+                            k = randrole(FALSE);
+                    } else {
+                        k = choice - 1;
+                    }
+                }
+                ROLE = k;
+            } /* needed role */
+        }     /* picking role */
+
+        if (nextpick == RS_RACE) {
+            nextpick = (ROLE < 0) ? RS_ROLE : RS_GENDER;
+            /* Select a race, if necessary;
+               force compatibility with role, try for compatibility
+               with pre-selected gender/alignment. */
+            if (RACE < 0 || !validrace(ROLE, RACE)) {
+                /* no race yet, or pre-selected race not valid */
+                if (pick4u == 'y' || pick4u == 'a' || RACE == ROLE_RANDOM) {
+                    k = pick_race(ROLE, GEND, ALGN, PICK_RANDOM);
+                    if (k < 0) {
+                        pline("Incompatible race!");
+                        k = randrace(ROLE);
+                    }
+                } else { /* pick4u == 'n' */
+                    /* Count the number of valid races */
+                    n = 0; /* number valid */
+                    k = 0; /* valid race */
+                    for (i = 0; races[i].noun; i++)
+                        if (ok_race(ROLE, i, GEND, ALGN)) {
+                            n++;
+                            k = i;
+                        }
+                    if (n == 0) {
+                        for (i = 0; races[i].noun; i++)
+                            if (validrace(ROLE, i)) {
+                                n++;
+                                k = i;
+                            }
+                    }
+                    /* Permit the user to pick, if there is more than one */
+                    if (n > 1) {
+                        win = create_nhwindow(NHW_MENU);
+                        start_menu(win);
+                        any = zeroany; /* zero out all bits */
+                        plsel_setup_racemenu(win, TRUE, ROLE, GEND, ALGN);
+                        role_menu_extra(ROLE_RANDOM, win, TRUE);
+                        any.a_int = 0; /* separator, not a choice */
+                        add_menu(win, NO_GLYPH, &any, 0, 0, ATR_NONE, "",
+                                 MENU_UNSELECTED);
+                        role_menu_extra(RS_ROLE, win, FALSE);
+                        role_menu_extra(RS_GENDER, win, FALSE);
+                        role_menu_extra(RS_ALGNMNT, win, FALSE);
+                        if (gotrolefilter())
+                            role_menu_extra(RS_filter, win, FALSE);
+                        end_menu(win, "Pick a race or species");
+                        n = select_menu(win, PICK_ONE, &selected);
+                        if (n > 0) {
+                            choice = selected[0].item.a_int;
+                            if (n > 1 && choice == ROLE_RANDOM)
+                                choice = selected[1].item.a_int;
+                        } else
+                            choice = ROLE_RANDOM;
+                        if (selected)
+                            free((genericptr_t) selected), selected = 0;
+                        destroy_nhwindow(win);
+
+                        if (choice == RS_menu_arg(RS_ALGNMNT)) {
+                            ALGN = k = ROLE_NONE;
+                            nextpick = RS_ALGNMNT;
+                        } else if (choice == RS_menu_arg(RS_GENDER)) {
+                            GEND = k = ROLE_NONE;
+                            nextpick = RS_GENDER;
+                        } else if (choice == RS_menu_arg(RS_ROLE)) {
+                            ROLE = k = ROLE_NONE;
+                            nextpick = RS_ROLE;
+                        } else if (choice == RS_menu_arg(RS_filter)) {
+                            RACE = k = ROLE_NONE;
+                            if (plsel_reset_role_filtering())
+                                nextpick = RS_ROLE;
+                            else
+                                nextpick = RS_RACE;
+                        } else if (choice == ROLE_RANDOM) {
+                            k = pick_race(ROLE, GEND, ALGN, PICK_RANDOM);
+                            if (k < 0)
+                                k = randrace(ROLE);
+                        } else {
+                            k = choice - 1;
+                        }
+                    }
+                }
+                RACE = k;
+            } /* needed race */
+        }     /* picking race */
+
+        if (nextpick == RS_GENDER) {
+            nextpick = (ROLE < 0) ? RS_ROLE : (RACE < 0) ? RS_RACE
+                       : RS_ALGNMNT;
+            /* Select a gender, if necessary;
+               force compatibility with role/race, try for compatibility
+               with pre-selected alignment. */
+            if (GEND < 0 || !validgend(ROLE, RACE, GEND)) {
+                /* no gender yet, or pre-selected gender not valid */
+                if (pick4u == 'y' || pick4u == 'a' || GEND == ROLE_RANDOM) {
+                    k = pick_gend(ROLE, RACE, ALGN, PICK_RANDOM);
+                    if (k < 0) {
+                        pline("Incompatible gender!");
+                        k = randgend(ROLE, RACE);
+                    }
+                } else { /* pick4u == 'n' */
+                    /* Count the number of valid genders */
+                    n = 0; /* number valid */
+                    k = 0; /* valid gender */
+                    for (i = 0; i < ROLE_GENDERS; i++)
+                        if (ok_gend(ROLE, RACE, i, ALGN)) {
+                            n++;
+                            k = i;
+                        }
+                    if (n == 0) {
+                        for (i = 0; i < ROLE_GENDERS; i++)
+                            if (validgend(ROLE, RACE, i)) {
+                                n++;
+                                k = i;
+                            }
+                    }
+                    /* Permit the user to pick, if there is more than one */
+                    if (n > 1) {
+                        win = create_nhwindow(NHW_MENU);
+                        start_menu(win);
+                        any = zeroany; /* zero out all bits */
+                        plsel_setup_gendmenu(win, TRUE, ROLE, RACE, ALGN);
+                        role_menu_extra(ROLE_RANDOM, win, TRUE);
+                        any.a_int = 0; /* separator, not a choice */
+                        add_menu(win, NO_GLYPH, &any, 0, 0, ATR_NONE, "",
+                                 MENU_UNSELECTED);
+                        role_menu_extra(RS_ROLE, win, FALSE);
+                        role_menu_extra(RS_RACE, win, FALSE);
+                        role_menu_extra(RS_ALGNMNT, win, FALSE);
+                        if (gotrolefilter())
+                            role_menu_extra(RS_filter, win, FALSE);
+                        end_menu(win, "Pick a gender or sex");
+                        n = select_menu(win, PICK_ONE, &selected);
+                        if (n > 0) {
+                            choice = selected[0].item.a_int;
+                            if (n > 1 && choice == ROLE_RANDOM)
+                                choice = selected[1].item.a_int;
+                        } else
+                            choice = ROLE_RANDOM;
+                        if (selected)
+                            free((genericptr_t) selected), selected = 0;
+                        destroy_nhwindow(win);
+
+                        if (choice == RS_menu_arg(RS_ALGNMNT)) {
+                            ALGN = k = ROLE_NONE;
+                            nextpick = RS_ALGNMNT;
+                        } else if (choice == RS_menu_arg(RS_RACE)) {
+                            RACE = k = ROLE_NONE;
+                            nextpick = RS_RACE;
+                        } else if (choice == RS_menu_arg(RS_ROLE)) {
+                            ROLE = k = ROLE_NONE;
+                            nextpick = RS_ROLE;
+                        } else if (choice == RS_menu_arg(RS_filter)) {
+                            GEND = k = ROLE_NONE;
+                            if (plsel_reset_role_filtering())
+                                nextpick = RS_ROLE;
+                            else
+                                nextpick = RS_GENDER;
+                        } else if (choice == ROLE_RANDOM) {
+                            k = pick_gend(ROLE, RACE, ALGN, PICK_RANDOM);
+                            if (k < 0)
+                                k = randgend(ROLE, RACE);
+                        } else {
+                            k = choice - 1;
+                        }
+                    }
+                }
+                GEND = k;
+            } /* needed gender */
+        }     /* picking gender */
+
+        if (nextpick == RS_ALGNMNT) {
+            nextpick = (ROLE < 0) ? RS_ROLE : (RACE < 0) ? RS_RACE
+                       : RS_GENDER;
+            /* Select an alignment, if necessary;
+               force compatibility with role/race/gender. */
+            if (ALGN < 0 || !validalign(ROLE, RACE, ALGN)) {
+                /* no alignment yet, or pre-selected alignment not valid */
+                if (pick4u == 'y' || pick4u == 'a' || ALGN == ROLE_RANDOM) {
+                    k = pick_align(ROLE, RACE, GEND, PICK_RANDOM);
+                    if (k < 0) {
+                        pline("Incompatible alignment!");
+                        k = randalign(ROLE, RACE);
+                    }
+                } else { /* pick4u == 'n' */
+                    /* Count the number of valid alignments */
+                    n = 0; /* number valid */
+                    k = 0; /* valid alignment */
+                    for (i = 0; i < ROLE_ALIGNS; i++)
+                        if (ok_align(ROLE, RACE, GEND, i)) {
+                            n++;
+                            k = i;
+                        }
+                    if (n == 0) {
+                        for (i = 0; i < ROLE_ALIGNS; i++)
+                            if (validalign(ROLE, RACE, i)) {
+                                n++;
+                                k = i;
+                            }
+                    }
+                    /* Permit the user to pick, if there is more than one */
+                    if (n > 1) {
+                        win = create_nhwindow(NHW_MENU);
+                        start_menu(win);
+                        any = zeroany; /* zero out all bits */
+                        plsel_setup_algnmenu(win, TRUE, ROLE, RACE, GEND);
+                        role_menu_extra(ROLE_RANDOM, win, TRUE);
+                        any.a_int = 0; /* separator, not a choice */
+                        add_menu(win, NO_GLYPH, &any, 0, 0, ATR_NONE, "",
+                                 MENU_UNSELECTED);
+                        role_menu_extra(RS_ROLE, win, FALSE);
+                        role_menu_extra(RS_RACE, win, FALSE);
+                        role_menu_extra(RS_GENDER, win, FALSE);
+                        if (gotrolefilter())
+                            role_menu_extra(RS_filter, win, FALSE);
+                        end_menu(win, "Pick an alignment or creed");
+                        n = select_menu(win, PICK_ONE, &selected);
+                        if (n > 0) {
+                            choice = selected[0].item.a_int;
+                            if (n > 1 && choice == ROLE_RANDOM)
+                                choice = selected[1].item.a_int;
+                        } else
+                            choice = ROLE_RANDOM;
+                        if (selected)
+                            free((genericptr_t) selected), selected = 0;
+                        destroy_nhwindow(win);
+
+                        if (choice == RS_menu_arg(RS_GENDER)) {
+                            GEND = k = ROLE_NONE;
+                            nextpick = RS_GENDER;
+                        } else if (choice == RS_menu_arg(RS_RACE)) {
+                            RACE = k = ROLE_NONE;
+                            nextpick = RS_RACE;
+                        } else if (choice == RS_menu_arg(RS_ROLE)) {
+                            ROLE = k = ROLE_NONE;
+                            nextpick = RS_ROLE;
+                        } else if (choice == RS_menu_arg(RS_filter)) {
+                            ALGN = k = ROLE_NONE;
+                            if (plsel_reset_role_filtering())
+                                nextpick = RS_ROLE;
+                            else
+                                nextpick = RS_ALGNMNT;
+                        } else if (choice == ROLE_RANDOM) {
+                            k = pick_align(ROLE, RACE, GEND, PICK_RANDOM);
+                            if (k < 0)
+                                k = randalign(ROLE, RACE);
+                        } else {
+                            k = choice - 1;
+                        }
+                    }
+                }
+                ALGN = k;
+            } /* needed alignment */
+        }     /* picking alignment */
+
+    } while (ROLE < 0 || RACE < 0 || GEND < 0 || ALGN < 0);
+
+    /*
+     *  Role, race, &c have now been determined;
+     *  ask for confirmation and maybe go back to choose all over again.
+     *
+     *  No 'a' (rename) entry -- plname is handled by shim_askname --
+     *  and no 'q' (quit) entry; ESC counts as "yes".
+     */
+    getconfirmation = (picksomething && pick4u != 'a' && !flags.randomall);
+    while (getconfirmation) {
+        win = create_nhwindow(NHW_MENU);
+        start_menu(win);
+        any = zeroany; /* zero out all bits */
+        /* summary line "<alignment> <gender> <race> <role>" built by the
+           core from its translated data */
+        (void) root_plselection_prompt(pbuf, QBUFSZ,
+                                       ROLE, RACE, GEND, ALGN);
+        add_menu(win, NO_GLYPH, &any, 0, 0, ATR_NONE, pbuf,
+                 MENU_UNSELECTED);
+        /* blank separator */
+        add_menu(win, NO_GLYPH, &any, 0, 0, ATR_NONE, "", MENU_UNSELECTED);
+        any.a_int = 1;
+        add_menu(win, NO_GLYPH, &any, 'y', 0, ATR_NONE, "Yes; start game",
+                 MENU_SELECTED);
+        any.a_int = 2;
+        add_menu(win, NO_GLYPH, &any, 'n', 0, ATR_NONE,
+                 "No; choose role again", MENU_UNSELECTED);
+        end_menu(win, "Is this ok? [yn]");
+        n = select_menu(win, PICK_ONE, &selected);
+        /* ESC or Space/Return both count as "yes" -- never quit */
+        choice = (n > 0) ? selected[n - 1].item.a_int : 1;
+        if (selected)
+            free((genericptr_t) selected), selected = 0;
+        destroy_nhwindow(win);
+
+        if (choice == 2) {
+            /* start fresh, but bypass "shall I pick everything for you?"
+               step; any partial role selection via config file, command
+               line, or name suffix is discarded this time */
+            pick4u = 'n';
+            ROLE = RACE = GEND = ALGN = ROLE_NONE;
+            goto makepicks;
+        }
+        getconfirmation = FALSE;
+    }
+}
+
+#undef ROLE
+#undef RACE
+#undef GEND
+#undef ALGN
+
 /* 3.6.7 has no genl_player_setup, so the port must resolve the
  * character itself.  The callback gives the client a chance to set
- * flags.initrole &c through nethackGlobal.globals; anything still
- * unresolved afterwards is randomized, mirroring "player_selection:
- * random" behaviour. */
+ * flags.initrole &c through nethackGlobal.globals; a facet left at
+ * ROLE_NONE afterwards is chosen interactively with menus (see
+ * plsel_run_menus above), while ROLE_RANDOM facets are resolved
+ * randomly without prompting.  A client that wants no dialogs at all
+ * sets all four facets to ROLE_RANDOM in its shim_player_selection
+ * handler. */
 void shim_player_selection(void);
 void
 shim_player_selection(void)
@@ -712,6 +1360,10 @@ shim_player_selection(void)
     if (shim_graphics_callback)
         shim_graphics_callback("shim_player_selection", NULL, "v");
 #endif
+    if (flags.initrole == ROLE_NONE || flags.initrace == ROLE_NONE
+        || flags.initgend == ROLE_NONE || flags.initalign == ROLE_NONE)
+        plsel_run_menus();
+
     if (flags.initrole < 0)
         flags.initrole = ROLE_RANDOM;
     if (flags.initrace < 0)
